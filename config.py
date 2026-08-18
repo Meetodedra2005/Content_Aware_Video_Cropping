@@ -9,6 +9,8 @@ action scenes, etc.) without touching the core logic. This is what makes the
 solution "widely adaptable" rather than hard-coded to one video genre.
 """
 
+import os
+
 # ---------------------------------------------------------------------------
 # Frame sampling
 # ---------------------------------------------------------------------------
@@ -79,9 +81,40 @@ CROP_PADDING_FRACTION = 0.25
 CROP_MIN_HEIGHT_FRACTION = 0.6
 
 # ---------------------------------------------------------------------------
+# Rendering (Phase 5)
+# ---------------------------------------------------------------------------
+# Height of the rendered portrait video; width follows TARGET_ASPECT_RATIO.
+# 1920 (i.e. 1080x1920) is the resolution the social platforms expect.
+#
+# Note this usually means UPSCALING: a 9:16 window cut from a 1080p frame is
+# 607px wide, so reaching 1080 wide is a ~1.8x enlargement. That is inherent to
+# reframing landscape into portrait, not a flaw in the renderer -- but it is why
+# CROP_ZOOM_ENABLED defaults to False, since zooming compounds it.
+OUTPUT_HEIGHT = 1920
+
+# H.264 quality. CRF is the quality knob: lower is better and larger, and the
+# useful range is roughly 18 (visually lossless) to 28 (soft). 20 keeps
+# re-compression artefacts invisible on the kind of footage in the datasets.
+H264_CRF = 20
+
+# Encoder speed/compression tradeoff. "medium" is x264's own default and a
+# sensible balance; "slow" buys a few percent bitrate, "veryfast" saves time.
+H264_PRESET = "medium"
+
+# Only used when the source audio has to be re-encoded (i.e. it is not already
+# AAC or MP3, which are copied through untouched).
+AUDIO_BITRATE = "192k"
+
+# ---------------------------------------------------------------------------
 # YOLO object detection
 # ---------------------------------------------------------------------------
-YOLO_WEIGHTS_PATH = "src/yolov8n.pt"
+# Resolved relative to THIS file, not the working directory. The previous value
+# was the cwd-relative "src/yolov8n.pt", which only ever worked because a stray
+# duplicate happened to sit at src/src/yolov8n.pt -- deleting that copy, or
+# running from anywhere other than src/, broke model loading. If the bundled
+# weights are absent, the bare name is used and Ultralytics downloads them.
+_BUNDLED_WEIGHTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "yolov8n.pt")
+YOLO_WEIGHTS_PATH = _BUNDLED_WEIGHTS if os.path.exists(_BUNDLED_WEIGHTS) else "yolov8n.pt"
 YOLO_CONFIDENCE_THRESHOLD = 0.35   # detections below this are discarded
 YOLO_TARGET_CLASSES = None         # None = all COCO classes; or restrict e.g. {"person", "car", "dog"}
 

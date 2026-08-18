@@ -1,0 +1,26 @@
+# Python bytecode -- was previously committed by accident, which meant every run
+# showed up as a source change in git status.
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Model weights. yolov8n.pt is ~6MB and Ultralytics re-downloads it on demand,
+# so there is no reason to carry it in the repository.
+*.pt
+
+# Rendered output and generated test clips -- reproducible from the source
+# videos by re-running the pipeline, and large.
+output/
+data/synthetic_*.mp4
+
+# OS and editor noise
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/

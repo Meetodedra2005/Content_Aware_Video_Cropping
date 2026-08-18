@@ -5,7 +5,7 @@ Each entry follows: **Problem → Options → Chosen → Reason → Rejected bec
 For *how* the system works, see [workflow.md](workflow.md). For status and test
 results, see [workdone.md](workdone.md).
 
-Decisions marked **[P3]** were made or revised during Phase 3, **[P4]** during Phase 4.
+Decisions marked **[P3]**–**[P6]** were made or revised during the correspondingly numbered phase.
 
 ---
 
@@ -624,6 +624,165 @@ per-frame pixel work.
 
 ---
 
+## Rendering (Phase 5)
+
+### D28. Why is the frame rate passed as a rational, not a float? **[P5]** <a id="d28"></a>
+
+**Problem.** The output must play at exactly the source's frame rate. Get it
+even slightly wrong and audio drifts against video — inaudibly at first, then
+obviously by the end of a long clip.
+
+**Options.** Use OpenCV's `CAP_PROP_FPS` float; round it to 2dp; read the exact
+rational from FFprobe.
+
+**Chosen.** FFprobe's `r_frame_rate`, passed to FFmpeg verbatim as a string
+(`24000/1001`), for both the raw input and the output timebase.
+
+**Reason.** NTSC-derived rates are *defined* as rationals — 24000/1001,
+30000/1001, 60000/1001 — and are not exactly representable as decimals. The
+dataset contains all three, plus exact 25/1 and 24/1. A float carries a small
+per-frame duration error; over 4300 frames (the 59.94fps clip) that accumulates.
+Rounding to 23.98 is far worse: an error of ~0.0002 fps compounds to roughly a
+quarter-second of drift over three minutes.
+
+Passing the rational makes the output timebase *identical* to the source's, so
+drift is impossible by construction rather than merely small. Unit-tested across
+all five rates in the dataset, and re-verified on the written file after every
+render.
+
+---
+
+### D29. Why copy audio instead of re-encoding it? **[P5]**
+
+**Problem.** The audio has to get from source to output.
+
+**Chosen.** `-c:a copy` when the source codec is MP4-legal (AAC or MP3),
+re-encode to AAC otherwise.
+
+**Reason.** A copy is bit-exact and instant — no generation loss, no CPU. Every
+video in both datasets is AAC, so in practice the audio is never touched. The
+re-encode branch exists because Opus, Vorbis and PCM cannot be copied into an
+MP4 that players reliably open; producing a technically-valid file that some
+devices refuse would be worse than a transparent 192k transcode.
+
+---
+
+### D30. Why is `-shortest` avoided on a full render? **[P5]** <a id="d30"></a>
+
+**Problem.** Video and audio streams rarely end at exactly the same instant, so
+which one defines the output length?
+
+**Chosen.** Neither is forced on a full render. `-shortest` is applied *only*
+when rendering a slice (`--max-seconds`).
+
+**Reason.** This was found by measurement, not assumption. On the interview clip
+the source's audio stream is 26.122s while its video stream is 26.067s — the
+audio genuinely runs ~55ms past the last video frame, and the container reports
+the longer figure as the file's duration. An earlier manual workaround used
+`-shortest` and produced a 26.067s file: it was **silently discarding real
+audio**.
+
+Dropping it makes the output reproduce the source's stream structure faithfully,
+and output duration then matches the source exactly (26.122s vs 26.122s,
+verified).
+
+The partial case is genuinely different: there, the audio is full-length while
+only N seconds of video were rendered, so it *must* be cut.
+
+---
+
+### D31. Why pipe frames to FFmpeg instead of writing an intermediate file? **[P5]**
+
+**Problem.** How do the cropped frames reach the encoder?
+
+**Options.** Write a lossless intermediate then encode it; write PNGs then
+encode; pipe raw frames to FFmpeg's stdin.
+
+**Chosen.** Pipe raw BGR24 to stdin, encode and mux in one pass.
+
+**Reason.** An intermediate costs a full extra pass over the data plus a large
+temporary file — a lossless 1080×1920 intermediate for a three-minute clip is
+tens of gigabytes. Piping keeps it to a single pass with nothing on disk but the
+final output. `bgr24` is specified because that is OpenCV's native channel
+order; declaring `rgb24` would swap red and blue in every frame.
+
+FFmpeg's stderr goes to a temp file rather than a pipe, because a pipe can fill
+and deadlock the encoder while frames are still being written into stdin.
+
+---
+
+### D32. Why verify the output after writing it? **[P5]**
+
+**Problem.** A render can "succeed" and still be wrong.
+
+**Chosen.** Probe the finished file and check codec, pixel format, dimensions,
+frame rate against the source, frame count against frames written, audio
+presence, and duration. Report failures and exit non-zero.
+
+**Reason.** Every failure mode here produces a file that opens and plays. Audio
+silently absent because a map was wrong; frame rate subtly off; fewer frames
+than were fed in. None of these announce themselves, and all of them are cheap
+to detect afterwards. Given the encode itself takes minutes, a second of probing
+is free insurance — and it is what lets `render.py` be used in a script.
+
+---
+
+### D33. Why render at `avg_frame_rate` when it disagrees with `r_frame_rate`? **[P6]** <a id="d33"></a>
+
+**Problem.** D28 established that the frame rate must be an exact rational. It
+did not establish *which* rational, and the container offers two.
+
+**Options.** Always `r_frame_rate` (the nominal rate); always `avg_frame_rate`;
+choose between them.
+
+**Chosen.** `avg_frame_rate` when it differs from `r_frame_rate` by more than
+0.2%, otherwise `r_frame_rate`.
+
+**Reason.** Found by measurement, on the dataset's 59.94fps clip. Its container
+stores presentation timestamps in **milliseconds**, and 16.683ms is not
+representable at that precision — so frames alternate between 16ms and 17ms
+intervals. Over 4213 frames the rounding accumulates and the source's real
+timeline runs **70.801s**, against the 70.287s that 4213 frames at 60000/1001
+implies.
+
+Rendering at the nominal rate produced video half a second shorter than the
+source's own timeline while the audio was copied at full length, so the two
+drifted apart progressively — around 0.5s by the end, where ~100ms is already
+visible as bad lip sync.
+
+`avg_frame_rate` is frames divided by duration, so rendering at it reproduces
+the source's timeline *by construction*: total video duration comes out
+identical and audio stays locked.
+
+**Why a tolerance rather than always using the average.** On a well-formed file
+the two agree to within rounding — the 24fps clip reports 23.97602 nominal
+against 23.97668 average, a difference in the fifth decimal that comes from the
+duration field's own precision. Switching rates for that would replace a clean,
+canonical rational (`24000/1001`) with an ugly derived one (`625000/26067`) for
+no benefit. 0.2% is comfortably above the noise and far below the 0.75% real
+divergence that mattered.
+
+**Rejected.** Always using the nominal rate is what caused the bug. Always using
+the average discards exact rationals on the 20 of 21 files that do not need it.
+
+---
+
+### D34. Why does a batch continue after one video fails? **[P6]**
+
+**Problem.** Rendering 21 videos takes hours. What should happen when one fails?
+
+**Chosen.** Catch per-video, print the traceback, record the failure, continue,
+and exit non-zero at the end with the failures listed.
+
+**Reason.** Aborting the batch means one unreadable file costs you the twenty
+renders that would have succeeded — and you discover it hours later. Failing
+loudly *per video* while completing the rest gives both the results and the
+diagnosis in one pass. The non-zero exit code keeps it usable from a script;
+`--skip-existing` then makes a re-run cheap, since the successful outputs are
+left alone.
+
+---
+
 ## Alternatives considered and rejected overall
 
 | Alternative | Why rejected |
@@ -633,5 +792,10 @@ per-frame pixel work.
 | Kalman filter for smoothing | Models a constant-velocity subject; a talking head is not, and the added state buys nothing over EMA + dead zone for this task |
 | Letterboxing an oversized target | Wastes the portrait canvas the reframing exists to fill (D27) |
 | Interpolating crop coords between decisions | Needs lookahead and buffering, and produces a seamed path (D24) |
+| `cv2.VideoWriter` for final output | Cannot carry audio at all, and is limited to whatever codecs the local build bundles (D23) |
+| A lossless intermediate file before encoding | An extra full pass and tens of GB on disk, for nothing piping does not give (D31) |
+| `-shortest` on a full render | Silently truncates audio that is legitimately longer than the video (D30) |
+| Always rendering at the nominal frame rate | Desyncs sources whose timebase cannot express the frame interval (D33) |
+| Aborting a batch on the first failure | One bad file would cost every remaining render (D34) |
 | Class-importance weighting | See D8 — the detector's labels proved unreliable on real footage |
 | Shot-boundary detection before selection | Would improve cut handling, but the lost-subject grace period (D14) already produces correct behaviour at shot changes. Worth revisiting in Phase 6 |

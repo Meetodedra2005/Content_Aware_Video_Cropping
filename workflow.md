@@ -6,7 +6,8 @@ This document answers one question: **what happens from the moment a video
 enters the system until a portrait video comes out?**
 
 For *why* each decision was made, see [logic.md](logic.md). For current status
-and test results, see [workdone.md](workdone.md).
+and test results, see [workdone.md](workdone.md). For **how to actually run
+it**, see [RUNNING.md](RUNNING.md).
 
 ---
 
@@ -55,10 +56,19 @@ and test results, see [workdone.md](workdone.md).
                                     |
                           -> CropWindow (x, y, w, h)
                                     |
-   ============================= PHASE 5 ==============================
+   ========================== EVERY FRAME =============================
                                     |
-                    [13] Crop + resize every frame                [PHASE 5]
-                    [14] FFmpeg encode + original audio mux       [PHASE 5]
+                    [13] Cut the window out of the frame
+                                    |
+                    [14] Resize to output size (Lanczos up / area down)
+                                    |
+                    [15] Pipe raw BGR24 into FFmpeg's stdin
+                                    |
+   =========================== ONE PASS ===============================
+                                    |
+                    [16] H.264 encode + original audio muxed in
+                                    |
+                    [17] Verify the written file against the source
                                     |
                      OUTPUT VIDEO (9:16 portrait, audio preserved)
 ```
@@ -109,7 +119,10 @@ SmoothedTarget   (smoothing.py)   center_x, center_y, width, height, cut
       |                            "and this is where the camera actually is"
       v
 CropWindow       (cropping.py)    x, y, width, height, clamped_x/y, target_fits
-                                   "so cut exactly these pixels"
+      |                            "so cut exactly these pixels"
+      v
+raw BGR24 bytes  (renderer.py)    piped to FFmpeg, muxed with the source audio
+                                   "and this is the finished file"
 ```
 
 ---
@@ -297,11 +310,55 @@ letterboxing the output.
 
 ---
 
-## 6. Phase 5 — not yet built
+## 6. Rendering (Phase 5)
 
-Crop and resize every frame, encode with FFmpeg, and mux the original audio
-stream through untouched. `cv2.VideoWriter` has no audio support at all, so the
-final mux must be FFmpeg's job — see [logic.md D23](logic.md).
+`render.py` drives `ReframingPipeline` and feeds each cropped frame to
+`PortraitRenderer`.
+
+### Step 13–15 — Cut, resize, pipe
+
+The window is sliced straight out of the frame (safe because Phase 4 guarantees
+it is in-bounds and integer-clean), resized to the output size, and written as
+raw BGR24 bytes into FFmpeg's stdin. Nothing intermediate touches the disk.
+
+Resampling picks its filter by direction: **INTER_AREA** when shrinking, since it
+averages over source pixels rather than point-sampling them, and **Lanczos** when
+enlarging. Enlarging is the usual case — a 9:16 window cut from a 16:9 frame is
+narrow, so reaching 1080 wide is typically a ~1.8× upscale.
+
+### Step 16 — Encode and mux in one pass
+
+FFmpeg takes two inputs: our frames on `pipe:0`, and the source file purely so
+its audio can be mapped across.
+
+```
+ffmpeg -f rawvideo -pixel_format bgr24 -video_size WxH -framerate 24000/1001 -i pipe:0
+       -i SOURCE
+       -map 0:v:0 -map 1:a:0
+       -c:v libx264 -preset medium -crf 20 -pix_fmt yuv420p -r 24000/1001
+       -c:a copy
+       -movflags +faststart  OUTPUT
+```
+
+Three details carry most of the correctness:
+
+* **The frame rate is an exact rational**, read from FFprobe and passed through
+  untouched. A float — even OpenCV's full-precision one — puts an error in every
+  frame's duration that accumulates into audible drift. See
+  [logic.md D28](logic.md#d28).
+* **Audio is copied, not re-encoded**, whenever the source codec is MP4-legal
+  (AAC or MP3 — which covers every dataset video). Only exotic codecs get
+  transcoded.
+* **`-shortest` is deliberately absent** on a full render. Source audio is often
+  genuinely longer than source video, and truncating it would discard real
+  content. It is applied only for `--max-seconds`.
+
+### Step 17 — Verify
+
+The written file is probed and checked against the source: codec, pixel format,
+dimensions, frame rate, frame count, audio presence, and duration. A render that
+produces a playable-but-wrong file (silently no audio, drifting rate) fails here
+rather than being handed over as finished.
 
 ---
 

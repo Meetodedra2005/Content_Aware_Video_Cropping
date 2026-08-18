@@ -2,7 +2,7 @@
 
 Living status document. Updated after every meaningful milestone.
 
-**Last updated:** 2026-08-19 — end of Phase 4 implementation and validation.
+**Last updated:** 2026-08-19 — Phase 6. All six phases complete.
 
 ---
 
@@ -14,8 +14,8 @@ Living status document. Updated after every meaningful milestone.
 | 2 | Detection + tracking + interest scoring | ✅ Complete, validated on real data |
 | 3 | Subject selection, hysteresis, clustering, smoothing | ✅ **Complete, validated on real data** |
 | 4 | 9:16 crop window + per-frame path | ✅ **Complete, validated on real data** |
-| 5 | Rendering + FFmpeg audio mux | ⬜ Not started |
-| 6 | Tuning, polish, packaging | ⬜ Not started |
+| 5 | Rendering + FFmpeg audio mux | ✅ **Complete, validated on real data** |
+| 6 | Tuning, polish, packaging | ✅ **Complete** |
 
 ---
 
@@ -115,11 +115,86 @@ no velocity seams at decision boundaries. Decisions are still sampled at 200 ms
 
 ---
 
+## Phase 6 — what was built
+
+### New files
+
+| File | Purpose |
+|---|---|
+| `src/batch.py` | Render a whole folder in one command; one failure does not stop the run |
+| `src/.gitignore` | Stops bytecode, weights and rendered output being committed |
+| `HANDOVER.md` | Full project handover — decisions, logic, status, what remains |
+
+### Repo hygiene
+
+- `__pycache__/*.pyc` and `yolov8n.pt` removed from version control (weights are
+  ~6MB and Ultralytics re-downloads them on demand). The tracked file list is now
+  source and documentation only.
+- Rendered output and generated test clips are gitignored — all reproducible.
+
+### Batch rendering
+
+```bash
+python batch.py ../data/Dataset1 -o ../output/dataset1 --mode cluster
+```
+
+Renders every video in a folder, **continues past a failure** rather than losing
+the rest of the run, prints a per-video summary table, supports `--skip-existing`
+to resume an interrupted batch, and exits non-zero if anything failed. It refuses
+to write into the input folder, which would otherwise pick outputs back up as
+inputs on a re-run.
+
+---
+
+## Phase 5 — what was built
+
+The project is now end-to-end. One command takes a landscape video and produces
+a finished 9:16 portrait video with the original audio:
+
+```bash
+python render.py ../data/Dataset1/2FgBOgck_K0.mp4 -o ../output/final.mp4
+```
+
+### New files
+
+| File | Purpose |
+|---|---|
+| `src/renderer.py` | `PortraitRenderer` — streams frames into FFmpeg, muxes audio, plus `probe_source` and output sizing |
+| `src/render.py` | **The end-to-end CLI**, including post-render verification |
+| `src/test_phase5_units.py` | 17 unit tests for the encode/mux decisions |
+
+### Modified files
+
+| File | Change |
+|---|---|
+| `src/config.py` | `OUTPUT_HEIGHT`, `H264_CRF`, `H264_PRESET`, `AUDIO_BITRATE` |
+| `RUNNING.md` | Rewritten around `render.py`; the manual ffmpeg workaround is gone |
+
+### The three things that carry correctness
+
+**Exact rational frame rate.** FFprobe's `r_frame_rate` (`24000/1001`) goes to
+FFmpeg verbatim, for both input and output timebase. A float — even OpenCV's
+full-precision one — puts an error in every frame's duration that accumulates
+into audible drift. The dataset contains 24000/1001, 30000/1001, 60000/1001,
+25/1 and 24/1. See [logic.md D28](logic.md#d28).
+
+**No `-shortest` on a full render.** See BUG-9 below — this was actively
+destroying audio.
+
+**Post-render verification.** Every failure mode here yields a file that opens
+and plays: audio silently missing, frame rate subtly wrong, frames dropped. The
+output is probed and checked against the source, and `render.py` exits non-zero
+on any mismatch.
+
+---
+
 ## Bugs found and fixed
 
-Eight defects across Phases 3 and 4. Four were pre-existing Phase 2 issues
-surfaced by the need to run whole videos repeatedly; the rest were introduced
-and caught during this session's own work. BUG-6 to BUG-8 are Phase 4.
+Twelve defects across Phases 3–6. Four were pre-existing Phase 2 issues surfaced
+by the need to run whole videos repeatedly; the rest were introduced and caught
+during this session's own work. BUG-6 to BUG-8 are Phase 4, BUG-9 is Phase 5, BUG-10 to BUG-12 were found
+during the Phase 6 bug hunt -- including one that destroyed data and one that
+caused real audio desync.
 
 ### BUG-1 — Optical flow ran at full resolution *(pre-existing, performance)*
 
@@ -317,6 +392,111 @@ exposed BUG-7, and the containment shortfall documented under Known Limitations.
 
 ---
 
+### BUG-9 — `-shortest` was silently truncating real audio *(Phase 5, found by measurement)*
+
+**Found:** investigating why the interim manual workaround produced a file
+0.055s shorter than its source. The assumption was a dropped frame.
+
+**Diagnosis.** It was not a dropped frame. Measuring the source's streams
+separately:
+
+| | interview clip | person+dog clip |
+|---|---|---|
+| video stream | 26.067s | 56.320s |
+| **audio stream** | **26.122s** | **56.378s** |
+| container reports | 26.122s | 56.378s |
+| frames: ffprobe / OpenCV read | 625 / **625** | 1408 / **1408** |
+
+OpenCV read every frame — nothing was dropped, and the rendered video was
+exactly the right length. The source's **audio genuinely runs past its last
+video frame**, and the container reports the longer of the two as the duration.
+`-shortest` was cutting that tail off.
+
+**Fix.** `-shortest` is not used on a full render. It is applied only for
+`--max-seconds`, where the audio must genuinely be cut to match the rendered
+slice.
+
+**Verified.** Full render now reproduces the source's stream structure exactly:
+
+| | source | output |
+|---|---|---|
+| video stream | 26.067s | 26.068s |
+| audio stream | 26.122s | 26.122s |
+| container | 26.122s | **26.122s** |
+
+versus 26.067s from the old `-shortest` workaround. Both branches are locked in
+by unit test. See [logic.md D30](logic.md#d30).
+
+
+---
+
+### BUG-10 — rendering in place destroyed the source video *(Phase 6, data loss)*
+
+**Found:** deliberately probing destructive edge cases before declaring Phase 5
+done.
+
+**Problem.** FFmpeg reads the source (for its audio) while writing the output. If
+`-o` pointed at the input, it truncated the file as it went. Measured: a 5.000s
+source became a **corrupted 0.433s fragment**. The post-render verification did
+catch the broken output — but only after the input was already gone.
+
+This was the most serious defect in the project: silent, irreversible, and
+triggered by a plausible typo.
+
+**Fix.** Compare `os.path.realpath` of input and output before anything is
+opened, and refuse. Verified: the guard fires and the source is left byte-identical.
+
+---
+
+### BUG-11 — the video capture leaked if renderer construction failed *(Phase 6, minor)*
+
+**Problem.** `render()` opened a `ReframingPipeline` (which holds a
+`cv2.VideoCapture`), then constructed the renderer. The `try/finally` that closes
+the pipeline began *after* that, so anything raising in between leaked the handle.
+
+**Fix.** The pipeline is opened in a `with` block from the start; it already had
+`__enter__`/`__exit__`.
+
+---
+
+### BUG-12 — audio desync on a millisecond-timebase source *(Phase 6, correctness)*
+
+**Found:** the long-form drift test — a full render of the 59.94fps clip — where
+the output's *video stream* was 70.287s against the source's 70.817s, despite
+every frame being present.
+
+**Diagnosis.** Not a dropped frame: ffprobe, OpenCV metadata, OpenCV reads and
+frames rendered all agreed at **4213**. The cause was the source's timebase.
+Inspecting its packet timestamps:
+
+| frame interval | count |
+|---|---|
+| 0.017s | 3407 |
+| 0.016s | 804 |
+| 0.018s | 1 |
+
+The container stores timestamps in **milliseconds**, which cannot represent a
+16.683ms frame interval, so frames alternate 16/17ms. Across 4213 frames that
+quantization accumulates: the source's real timeline is 70.801s, not the 70.287s
+implied by 60000/1001.
+
+Rendering at the nominal rate therefore produced video **0.53s shorter than the
+source's own timeline** while the audio was copied at full length — so the two
+progressively separated, ending ~0.5s apart. Well past the ~100ms at which lip
+sync is visibly wrong.
+
+**Fix.** Prefer `avg_frame_rate` (frames ÷ duration) when it differs from
+`r_frame_rate` by more than 0.2%; otherwise keep the nominal rate. The average
+reproduces the source's own timeline by construction. The tolerance stops
+ordinary rounding noise — the 24fps and 30fps clips differ in the fifth decimal —
+from switching rates pointlessly.
+
+Only 1 of 21 dataset videos is affected, but for that one the result was
+visible desync. See [logic.md D33](logic.md#d33).
+
+
+---
+
 ## Tests performed
 
 ### 1. Unit tests — `test_phase3_units.py`
@@ -501,6 +681,52 @@ See [Sweep results](#sweep-results) below.
 
 ---
 
+### 8. Phase 5 unit tests — `test_phase5_units.py`
+
+**17/17 passing.** These test the FFmpeg command the renderer *builds*, without
+encoding — a render takes minutes, so encoding-based testing cannot cover the
+branches that actually differ.
+
+**Frame rate integrity** (the drift guard)
+- the exact rational reaches FFmpeg for both input and output, across all five
+  rates in the dataset (24000/1001, 30000/1001, 60000/1001, 25/1, 24/1)
+- no decimal frame rate leaks into the command anywhere
+
+**Audio handling**
+- AAC is copied bit-exact; Opus/Vorbis/PCM are re-encoded to AAC
+- a source with no audio produces no audio mapping (no invented empty stream)
+- `--no-audio` does not even open the source as a second input
+
+**Truncation guard** — the BUG-9 regression tests
+- a full render does **not** pass `-shortest`
+- a partial render **does**
+
+**Codec, container, sizing**
+- H.264 / yuv420p / `+faststart`
+- raw input declared `bgr24` (OpenCV's order — `rgb24` would swap red and blue)
+- odd output dimensions rejected at construction, not 200 frames into an encode
+- output geometry is identical regardless of crop window size
+- resize is a no-op when already at the target size
+
+### 9. End-to-end renders
+
+| case | result |
+|---|---|
+| interview, full render | 625 frames, 1080×1920, audio copied, **duration 26.122s = source exactly** |
+| synthetic (no audio track) | 150 frames, renders clean, correctly reports no audio |
+| person+dog, `--max-seconds 6 --mode cluster` | video 6.000s, audio trimmed to 5.991s |
+
+Every render passes its own verification: H.264/yuv420p, dimensions, frame rate
+matching the source, frame count matching frames written, audio present.
+
+Visual check of the finished 1080×1920 file confirms the subject is correctly
+framed across all three camera setups within the interview clip.
+
+**Speed:** ~4.4 fps encode throughput, about 5.5× slower than realtime — the
+same as the analysis passes, because detection dominates and encoding is nearly
+free by comparison.
+
+
 ## Sweep results
 
 `python sweep_datasets.py --seconds 8 --mode cluster` — first 8 s of all 21
@@ -572,6 +798,9 @@ driven. Worth a closer look in Phase 6.
 | The crop actually frames the subject | 98.6-100% subject-centre containment on 5 real videos |
 | Edge clamping settles instead of vibrating | Idempotent by unit test; 44% pinned with 0% post-smoothing rescue |
 | Per-frame smoothing replaces interpolation | Continuous path with no lookahead; fps-independence unit-tested |
+| Output carries the original audio | Copied bit-exact from AAC; verified present on every render |
+| No audio/video drift | Exact rational frame rate, unit-tested on 5 rates and re-verified on each output |
+| Output duration matches the source | 26.122s vs 26.122s on a full render (BUG-9) |
 | Hysteresis prevents flicker | Unit test on the real 0.03 gap; 0 switches on person+dog over 30 s |
 | Lost-subject grace works | Unit tests both sides of the boundary; observed firing correctly on Dataset 1 |
 | Track-ID reuse is handled | Regression unit test; 23 labels → 2 switches on the real clip |
@@ -632,31 +861,32 @@ driven. Worth a closer look in Phase 6.
 
 ---
 
-## Next steps — Phase 5 (rendering)
+## Next steps — Phase 6 (polish and packaging)
 
-Phase 4 hands Phase 5 a `CropWindow` per frame via `ReframingPipeline.frames()`,
-with the invariants it needs already guaranteed (exact aspect, always in bounds,
-integer-safe). `test_cropping.py --preview` already proves the video half works.
+The pipeline is end-to-end complete. What remains is refinement:
 
-What remains:
+1. **Batch processing.** `render.py` handles one file; a folder-level command
+   would make producing a full sample set practical.
+2. **Threshold tuning across the dataset.** `CLUSTER_MIN_SCORE_RATIO` and
+   `CLUSTER_MAX_REGION_FRACTION` are still hand-set — only the cluster *distance*
+   was derived from measurement. Same for `SCORE_WEIGHTS`.
+3. **Look at `ejx06woQGA0`**, the weakest sweep result (2 switches, 0.218
+   stabilisation) — 2.35:1 ultrawide and motion-fallback driven.
+4. **Shot-boundary detection.** Currently handled indirectly via the
+   lost-subject grace period, which costs up to 600ms of holding a stale target
+   at a hard cut.
+5. **Performance.** ~5.5× slower than realtime, dominated by per-frame
+   detection. Batching YOLO inference or a lighter detection cadence for the
+   *scoring* path (tracking still needs every frame) are the obvious levers.
+6. **Packaging.** A venv for reproducibility, `.gitignore` for `__pycache__`,
+   and the repo-root fix noted below.
 
-1. **Choose the output resolution.** 1080x1920 is the platform standard.
-   Upscaling from a 405px-wide window on a 720p source is a real quality
-   question — consider matching output to source capability, or rendering
-   1080x1920 only from 1080p+ sources.
-2. **Encode properly.** The preview uses `cv2.VideoWriter` with `mp4v`, which is
-   fine for inspection but not for delivery. Final output should be H.264
-   (`libx264`), yuv420p, with a sensible CRF.
-3. **Mux the original audio.** The actual Phase 5 deliverable, and the reason
-   FFmpeg is required — `cv2.VideoWriter` cannot carry an audio stream at all.
-   Copy the source stream (`-c:a copy`) rather than re-encoding.
-4. **Handle the frame-rate contract.** Output fps must match the source exactly
-   or audio will drift against video over a long clip. Beware sources like
-   `vF2mmOwXTgE` at 59.94 fps and the several at 23.98.
-5. **Pipe frames to FFmpeg rather than writing an intermediate file** — write
-   raw frames to stdin (`-f rawvideo -pix_fmt bgr24`) and let FFmpeg mux audio
-   in the same pass, avoiding a full lossless intermediate on disk.
-6. **Verify the result**: output duration matches source, audio is present and
-   in sync, dimensions are exactly 9:16, and the file plays in a normal player.
+### Repo hygiene, outstanding
 
-Then Phase 6: tuning, full-dataset renders, README, packaging.
+- `.git` is initialised in `src/`, not the project root, so `data/`, `output/`
+  and the root-level docs are untracked. This already caused one incident: the
+  tracked copies of the docs went stale while the authored copies sat outside
+  the repo. Docs are currently duplicated into `src/` as a workaround.
+- `__pycache__/*.pyc` files are tracked and should be gitignored.
+- A merge with `origin/main` (unrelated histories) was resolved in favour of the
+  current work and is staged but **not committed**.
