@@ -61,6 +61,10 @@ class FrameCrop:
     scored: list                          # this frame's ranked candidates
     is_decision_frame: bool
     switched: bool                        # a subject switch happened on this frame
+    # Whether the TARGET had to be pulled back inside the frame before smoothing.
+    # This -- not window.clamped_* -- is the real "pinned against an edge" signal.
+    target_clamped_x: bool = False
+    target_clamped_y: bool = False
 
 
 class ReframingPipeline:
@@ -125,6 +129,7 @@ class ReframingPipeline:
                     switched = result.switched
                     self.decisions_made += 1
 
+            clamp_x = clamp_y = False
             if current is None:
                 # Nothing has been detected yet (a title card, a fade-in). Frame
                 # the centre so output exists from frame 0 rather than starting
@@ -142,7 +147,9 @@ class ReframingPipeline:
                 # Clamp the TARGET before smoothing, never the window after --
                 # see the cropping.py module docstring for why this ordering
                 # matters at frame edges.
-                clamped_target = self.cropper.clamp_target_bbox(current.target_bbox)
+                clamped_target, clamp_x, clamp_y = self.cropper.clamp_target_bbox(
+                    current.target_bbox
+                )
                 smoothed = self.smoother.update(
                     clamped_target, self.frame_dt_ms, switched=switched
                 )
@@ -158,6 +165,8 @@ class ReframingPipeline:
                 scored=scored,
                 is_decision_frame=is_decision,
                 switched=switched,
+                target_clamped_x=clamp_x,
+                target_clamped_y=clamp_y,
             )
             idx += 1
 

@@ -68,15 +68,18 @@ def draw_debug_overlay(frame, fc):
 
     # The actual 9:16 crop window -- thick, and red when pinned to an edge.
     w = fc.window
-    colour = (0, 80, 255) if (w.clamped_x or w.clamped_y) else (255, 255, 255)
+    pinned = fc.target_clamped_x or fc.target_clamped_y or w.clamped_x or w.clamped_y
+    colour = (0, 80, 255) if pinned else (255, 255, 255)
     x, y, ww, hh = w.to_int()
     cv2.rectangle(vis, (x, y), (x + ww, y + hh), colour, 3)
 
     flags = []
-    if w.clamped_x:
+    if fc.target_clamped_x:
         flags.append("CLAMP-X")
-    if w.clamped_y:
+    if fc.target_clamped_y:
         flags.append("CLAMP-Y")
+    if w.clamped_x or w.clamped_y:
+        flags.append("WINDOW-RESCUE")
     if not w.target_fits:
         flags.append("TARGET-WIDER-THAN-WINDOW")
     if fc.switched:
@@ -114,13 +117,21 @@ def run(video_path: str, max_seconds: Optional[float], debug_video: Optional[str
     debug_scale = 1.0
 
     violations: List[str] = []
-    clamped_x = clamped_y = not_fitting = 0
+    clamped_x = clamped_y = not_fitting = 0        # pre-smoothing (the real signal)
+    window_clamped = 0                              # post-smoothing safety net
     # Eased motion and hard cuts are measured separately. A cut deliberately
     # bypasses the pan speed limit, so folding it into the same "max step"
     # figure would report a correct subject switch as a smoothing failure.
     steps: List[float] = []
     cut_steps: List[float] = []
     widths = set()
+    # The metric that actually matters: did the window contain the subject we
+    # chose to follow? Every other number here can look healthy while the crop
+    # quietly frames empty space.
+    subject_frames = 0
+    subject_center_in = 0
+    subject_fully_in = 0
+    has_vertical_freedom = False
     prev_center = None
     expected_aspect = config.TARGET_ASPECT_RATIO[0] / config.TARGET_ASPECT_RATIO[1]
 
@@ -146,10 +157,23 @@ def run(video_path: str, max_seconds: Optional[float], debug_video: Optional[str
                     f"expected {iw}x{ih}")
 
             # -- behaviour metrics -------------------------------------------
-            clamped_x += int(w.clamped_x)
-            clamped_y += int(w.clamped_y)
+            clamped_x += int(fc.target_clamped_x)
+            clamped_y += int(fc.target_clamped_y)
+            window_clamped += int(w.clamped_x or w.clamped_y)
             not_fitting += int(not w.target_fits)
             widths.add(round(w.width, 1))
+            if w.height < pipe.frame_height - 1e-6:
+                has_vertical_freedom = True
+
+            if fc.selection is not None:
+                sx1, sy1, sx2, sy2 = fc.selection.primary.candidate.bbox
+                scx, scy = (sx1 + sx2) / 2.0, (sy1 + sy2) / 2.0
+                subject_frames += 1
+                if (w.x <= scx <= w.x + w.width) and (w.y <= scy <= w.y + w.height):
+                    subject_center_in += 1
+                if (sx1 >= w.x and sx2 <= w.x + w.width
+                        and sy1 >= w.y and sy2 <= w.y + w.height):
+                    subject_fully_in += 1
 
             cx, cy = w.center
             if prev_center is not None:
@@ -161,7 +185,7 @@ def run(video_path: str, max_seconds: Optional[float], debug_video: Optional[str
                 marker = "  <-- SWITCH" if fc.switched else ""
                 print(f"[{fc.frame_index:6d}] t={fc.time_ms / 1000:6.2f}s "
                       f"window=({ix:5d},{iy:4d}) {iw}x{ih} "
-                      f"{'CLAMPED' if (w.clamped_x or w.clamped_y) else '       '} "
+                      f"{'CLAMPED' if (fc.target_clamped_x or fc.target_clamped_y) else '       '} "
                       f"{'OVERFLOW' if not w.target_fits else '        '}{marker}")
 
             # -- optional outputs --------------------------------------------
@@ -229,14 +253,40 @@ def run(video_path: str, max_seconds: Optional[float], debug_video: Optional[str
 
     if n:
         print("\nFRAMING")
-        print(f"  window size(s)        : {sorted(widths)[:3]}"
-              f"{' ...' if len(widths) > 3 else ''} x "
-              f"{'variable' if len(widths) > 1 else 'fixed'} "
-              f"({len(widths)} distinct width{'s' if len(widths) != 1 else ''})")
+        if len(widths) == 1:
+            only = next(iter(widths))
+            print(f"  window width          : {only:.1f}px fixed "
+                  f"({only / pipe.frame_width * 100:.1f}% of frame width)")
+        else:
+            lo, hi = min(widths), max(widths)
+            print(f"  window width          : {lo:.1f} - {hi:.1f}px "
+                  f"({lo / pipe.frame_width * 100:.1f}% - "
+                  f"{hi / pipe.frame_width * 100:.1f}% of frame width), "
+                  f"{len(widths)} distinct values")
         print(f"  pinned to left/right  : {clamped_x}/{n} frames ({clamped_x / n * 100:.1f}%)")
-        print(f"  pinned to top/bottom  : {clamped_y}/{n} frames ({clamped_y / n * 100:.1f}%)")
+        if has_vertical_freedom:
+            print(f"  pinned to top/bottom  : {clamped_y}/{n} frames ({clamped_y / n * 100:.1f}%)")
+        else:
+            # A full-height window has exactly one legal vertical position, so
+            # "the desired centre was moved" is true on essentially every frame
+            # and carries no information. Reported as n/a rather than as a
+            # meaningless 100%.
+            print("  pinned to top/bottom  : n/a -- window is full frame height, "
+                  "so vertical position is fixed")
+        print(f"  post-smoothing rescue : {window_clamped}/{n} frames "
+              f"({window_clamped / n * 100:.1f}%) -- should stay near 0; the "
+              f"pre-smoothing clamp is meant to do this work")
         print(f"  target wider than win : {not_fitting}/{n} frames "
               f"({not_fitting / n * 100:.1f}%)")
+
+    if subject_frames:
+        print("\nSUBJECT CONTAINMENT (does the crop actually frame the subject?)")
+        print(f"  subject centre inside : {subject_center_in}/{subject_frames} "
+              f"({subject_center_in / subject_frames * 100:.1f}%)")
+        print(f"  subject fully inside  : {subject_fully_in}/{subject_frames} "
+              f"({subject_fully_in / subject_frames * 100:.1f}%)  "
+              f"-- can be low legitimately: a wide body/cluster box does not fit "
+              f"a 9:16 window")
 
     if steps:
         mean_step = sum(steps) / len(steps)
@@ -253,7 +303,8 @@ def run(video_path: str, max_seconds: Optional[float], debug_video: Optional[str
         print(f"  frames fully still    : {frozen}/{len(steps)} ({frozen / len(steps) * 100:.0f}%)")
         if cut_steps:
             print(f"  hard cuts (exempt)    : {len(cut_steps)}, max {max(cut_steps):.1f} px "
-                  f"-- intentional jumps on a confirmed subject switch")
+                  f"-- intentional jumps (initial subject acquisition, or a "
+                  f"hysteresis-confirmed switch)")
 
     if debug_video:
         print(f"\ndebug overlay written   : {debug_video}")

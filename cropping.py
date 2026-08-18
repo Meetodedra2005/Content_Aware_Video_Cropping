@@ -178,23 +178,33 @@ class CropWindowCalculator:
             return high, True
         return center, False
 
-    def clamp_target_bbox(self, target_bbox: Bbox) -> Bbox:
+    def clamp_target_bbox(self, target_bbox: Bbox) -> Tuple[Bbox, bool, bool]:
         """
-        Convenience wrapper: clamp a target *region* so the window that will be
-        built around it fits in frame, preserving the region's size.
+        Clamp a target *region* so the window built around it fits in frame,
+        preserving the region's size. Returns (bbox, clamped_x, clamped_y).
 
         This is the form the pipeline feeds to CropTargetSmoother -- the smoother
         works in target-region terms, so the clamp has to be expressed that way
         too.
+
+        The flags are returned rather than discarded because **this** is where
+        edge clamping actually happens. The flags on the finished CropWindow
+        describe only the post-smoothing safety net, which by design almost never
+        fires -- reporting those alone makes a video whose subject spends half its
+        time against the frame edge look like it never clamped at all.
         """
         x1, y1, x2, y2 = target_bbox
         tw, th = x2 - x1, y2 - y1
         cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
 
         win_w, win_h = self.window_size(tw, th)
-        cx, cy, _, _ = self.clamp_target_center(cx, cy, win_w, win_h)
+        cx, cy, clamped_x, clamped_y = self.clamp_target_center(cx, cy, win_w, win_h)
 
-        return (cx - tw / 2.0, cy - th / 2.0, cx + tw / 2.0, cy + th / 2.0)
+        return (
+            (cx - tw / 2.0, cy - th / 2.0, cx + tw / 2.0, cy + th / 2.0),
+            clamped_x,
+            clamped_y,
+        )
 
     # -- construction -------------------------------------------------------
 

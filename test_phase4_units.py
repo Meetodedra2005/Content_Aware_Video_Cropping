@@ -172,7 +172,7 @@ def test_clamp_target_bbox_preserves_size():
     calc = CropWindowCalculator(1920, 1080)
     with config_override(CROP_ZOOM_ENABLED=False):
         original = (10.0, 200.0, 210.0, 600.0)  # 200x400, hard against the left
-        clamped = calc.clamp_target_bbox(original)
+        clamped, was_clamped_x, _ = calc.clamp_target_bbox(original)
     ow = original[2] - original[0]
     oh = original[3] - original[1]
     cw = clamped[2] - clamped[0]
@@ -180,8 +180,9 @@ def test_clamp_target_bbox_preserves_size():
     moved = abs(((clamped[0] + clamped[2]) / 2) - ((original[0] + original[2]) / 2))
     check(
         "clamping the target moves it without changing its size",
-        abs(ow - cw) < 1e-6 and abs(oh - ch) < 1e-6 and moved > 1.0,
-        f"size {ow:.0f}x{oh:.0f} -> {cw:.0f}x{ch:.0f}, centre moved {moved:.1f}px",
+        abs(ow - cw) < 1e-6 and abs(oh - ch) < 1e-6 and moved > 1.0 and was_clamped_x,
+        f"size {ow:.0f}x{oh:.0f} -> {cw:.0f}x{ch:.0f}, centre moved {moved:.1f}px, "
+        f"clamp reported={was_clamped_x}",
     )
 
 
@@ -194,9 +195,9 @@ def test_clamped_target_is_a_fixed_point():
     """
     calc = CropWindowCalculator(1920, 1080)
     with config_override(CROP_ZOOM_ENABLED=False):
-        once = calc.clamp_target_bbox((10.0, 200.0, 210.0, 600.0))
-        twice = calc.clamp_target_bbox(once)
-        thrice = calc.clamp_target_bbox(twice)
+        once, _, _ = calc.clamp_target_bbox((10.0, 200.0, 210.0, 600.0))
+        twice, twice_clamped, _ = calc.clamp_target_bbox(once)
+        thrice, _, _ = calc.clamp_target_bbox(twice)
     drift = max(abs(a - b) for a, b in zip(once, thrice))
     check(
         "clamping is idempotent (a settled edge target stops moving)",
