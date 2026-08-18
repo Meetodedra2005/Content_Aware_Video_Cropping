@@ -23,7 +23,7 @@ code doesn't need to care where a region came from.
 """
 
 from __future__ import annotations
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import List, Optional
 import cv2
 import numpy as np

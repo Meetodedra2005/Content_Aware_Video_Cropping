@@ -10,18 +10,28 @@ as real objects, so this specifically exercises the motion-saliency fallback
 path alongside the rest of the pipeline.
 """
 
+import os
 import cv2
 import numpy as np
 
 WIDTH, HEIGHT = 1280, 720
 FPS = 30
 DURATION_SEC = 5
-OUTPUT_PATH = "data/synthetic_test.mp4"
+
+# Resolved relative to this file, not the working directory: the documented way
+# to run the harnesses is from inside src/, where a bare "data/..." path points
+# at a non-existent src/data/ and cv2.VideoWriter fails *silently* (it returns
+# an unopened writer rather than raising).
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUTPUT_PATH = os.path.join(_PROJECT_ROOT, "data", "synthetic_test.mp4")
 
 
 def generate():
+    os.makedirs(os.path.dirname(OUTPUT_PATH), exist_ok=True)
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     writer = cv2.VideoWriter(OUTPUT_PATH, fourcc, FPS, (WIDTH, HEIGHT))
+    if not writer.isOpened():
+        raise RuntimeError(f"could not open VideoWriter for {OUTPUT_PATH}")
 
     n_frames = FPS * DURATION_SEC
     for i in range(n_frames):

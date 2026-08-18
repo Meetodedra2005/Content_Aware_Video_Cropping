@@ -12,7 +12,6 @@ Bounding box convention used throughout this project:
 """
 
 from __future__ import annotations
-from dataclasses import dataclass
 from typing import Tuple
 import math
 
